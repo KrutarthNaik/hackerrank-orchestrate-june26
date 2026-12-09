@@ -1,6 +1,7 @@
 # Secrets and credentials
 .env
 .env.*
+!.env.example
 *.pem
 *.key
 credentials*.json
@@ -10,7 +11,7 @@ hackerrank_orchestrate/
 log.txt
 *.log
 
-# Python caches and environments
+# Python caches, environments, and packaging
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -18,3 +19,8 @@ __pycache__/
 .ruff_cache/
 .venv/
 venv/
+*.egg-info/
+build/
+dist/
+.coverage
+code.zip
