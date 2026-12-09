@@ -1,0 +1,61 @@
+"""Evaluation pipeline for Multi-Modal Evidence Review."""
+
+from .metrics import (
+    EvaluationMetrics,
+    MultiLabelMetrics,
+    compute_evaluation_metrics,
+    compute_macro_f1,
+    compute_multilabel_prf1,
+)
+from .report import (
+    SampleComparisonRow,
+    StrategySelection,
+    compare_strategies_per_sample,
+    render_evaluation_report,
+    select_final_strategy,
+)
+from .strategies import (
+    BudgetedVisionClient,
+    EvaluationBudgetError,
+    MAX_ALLOWED_PRIMARY_CALLS,
+    STRATEGY_A_ID,
+    STRATEGY_A_NAME,
+    STRATEGY_A_PROMPT_VERSION,
+    STRATEGY_B_ID,
+    STRATEGY_B_NAME,
+    STRATEGY_B_PROMPT_VERSION,
+    SharedEvaluationBudget,
+    StrategyEvaluationRun,
+    apply_deterministic_consistency_layer,
+    build_strategy_a_prompt,
+    evaluate_strategy,
+    parse_strategy_a_output,
+)
+
+__all__ = [
+    "BudgetedVisionClient",
+    "EvaluationBudgetError",
+    "EvaluationMetrics",
+    "MAX_ALLOWED_PRIMARY_CALLS",
+    "MultiLabelMetrics",
+    "STRATEGY_A_ID",
+    "STRATEGY_A_NAME",
+    "STRATEGY_A_PROMPT_VERSION",
+    "STRATEGY_B_ID",
+    "STRATEGY_B_NAME",
+    "STRATEGY_B_PROMPT_VERSION",
+    "SampleComparisonRow",
+    "SharedEvaluationBudget",
+    "StrategyEvaluationRun",
+    "StrategySelection",
+    "apply_deterministic_consistency_layer",
+    "build_strategy_a_prompt",
+    "compare_strategies_per_sample",
+    "compute_evaluation_metrics",
+    "compute_macro_f1",
+    "compute_multilabel_prf1",
+    "evaluate_strategy",
+    "parse_strategy_a_output",
+    "render_evaluation_report",
+    "select_final_strategy",
+]
