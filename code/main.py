@@ -5,15 +5,17 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Sequence
+from contextlib import nullcontext
 from pathlib import Path
 
 CODE_DIR = Path(__file__).resolve().parent
 if str(CODE_DIR) not in sys.path:
     sys.path.insert(0, str(CODE_DIR))
 
+from evidence_review.cache import CheckpointStore, InferenceCache  # noqa: E402
 from evidence_review.client import (  # noqa: E402
     EngineConfig,
-    MissingCredentialsError,
+    InferenceError,
     SUPPORTED_PROVIDERS,
     VisionModelClient,
 )
@@ -29,6 +31,7 @@ from evidence_review.engine import (  # noqa: E402
     ClaimVerificationEngine,
     RequestBudgetExceededError,
 )
+from evidence_review.prompting import ModelResponseError  # noqa: E402
 from evidence_review.schemas import write_predictions_csv  # noqa: E402
 
 
@@ -76,7 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-requests",
         type=int,
         default=None,
-        help="Maximum allowed vision model requests (overrides EVIDENCE_MAX_REQUESTS).",
+        help="Maximum allowed primary vision model requests (overrides EVIDENCE_MAX_REQUESTS).",
     )
     parser.add_argument(
         "--provider",
@@ -95,6 +98,64 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Sampling temperature override (default: 0.0).",
+    )
+    parser.add_argument(
+        "--cache-path",
+        type=Path,
+        default=None,
+        help="SQLite inference cache path (default: ../.cache/inference_cache.sqlite3).",
+    )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Disable persistent SQLite inference caching.",
+    )
+    parser.add_argument(
+        "--checkpoint-path",
+        type=Path,
+        default=None,
+        help="JSONL checkpoint path for resume support (default: ../checkpoints/<dataset>.ckpt.jsonl).",
+    )
+    parser.add_argument(
+        "--no-checkpoint",
+        action="store_true",
+        help="Disable JSONL checkpoint/resume persistence.",
+    )
+    parser.add_argument(
+        "--max-retries",
+        type=int,
+        default=None,
+        help="Maximum retry attempts on transient API errors (0-5, default: 2).",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="HTTP request timeout in seconds (default: 60.0).",
+    )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=None,
+        help="Conservative worker concurrency (1-4, default: 1).",
+    )
+    parser.add_argument(
+        "--max-image-side",
+        type=int,
+        default=None,
+        help="Maximum pixel dimension after proportional resize (default: 1280).",
+    )
+    parser.add_argument(
+        "--enable-second-pass",
+        action="store_true",
+        default=None,
+        help="Enable optional second-pass review for genuinely ambiguous cases.",
+    )
+    parser.add_argument(
+        "--second-pass-max-requests",
+        type=int,
+        default=None,
+        help="Separate request budget for optional second-pass reviews (default: 0).",
     )
     return parser
 
@@ -143,20 +204,44 @@ def _run_verification(
         claims = claims[: args.limit]
 
     output_path: Path = args.output if args.output is not None else default_output
-    config = EngineConfig.from_env(
-        provider=args.provider,
-        model=args.model,
-        max_requests=args.max_requests,
-        temperature=args.temperature,
-        env_paths=(CODE_DIR / ".env", CODE_DIR.parent / ".env"),
-    )
-    engine = ClaimVerificationEngine(config=config, client=client)
-
     try:
-        outputs = engine.verify_claims(claims, dataset_dir, history_by_user, requirements)
-    except (MissingCredentialsError, RequestBudgetExceededError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        config = EngineConfig.from_env(
+            provider=args.provider,
+            model=args.model,
+            max_requests=args.max_requests,
+            temperature=args.temperature,
+            timeout_seconds=args.timeout,
+            max_concurrency=args.concurrency,
+            max_retries=args.max_retries,
+            max_image_side=args.max_image_side,
+            enable_second_pass=args.enable_second_pass,
+            second_pass_max_requests=args.second_pass_max_requests,
+            env_paths=(CODE_DIR / ".env", CODE_DIR.parent / ".env"),
+        )
+    except ValueError as exc:
+        print(f"error: invalid configuration: {exc}", file=sys.stderr)
         return 2
+
+    cache_path = args.cache_path or (CODE_DIR.parent / ".cache" / "inference_cache.sqlite3")
+    checkpoint_path = args.checkpoint_path or (
+        CODE_DIR.parent / "checkpoints" / f"{args.dataset}.ckpt.jsonl"
+    )
+    checkpoint = None if args.no_checkpoint else CheckpointStore(checkpoint_path)
+    cache_ctx = nullcontext(None) if args.no_cache else InferenceCache(cache_path)
+
+    with cache_ctx as cache:
+        engine = ClaimVerificationEngine(config=config, client=client, cache=cache)
+        try:
+            outputs = engine.verify_claims(
+                claims,
+                dataset_dir,
+                history_by_user,
+                requirements,
+                checkpoint=checkpoint,
+            )
+        except (InferenceError, ModelResponseError, RequestBudgetExceededError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
 
     write_predictions_csv(output_path, outputs, expected_inputs=claims)
     print(
@@ -167,9 +252,16 @@ def _run_verification(
                 f"model: {config.model}",
                 f"claims_processed: {engine.stats.claims_processed}",
                 f"requests_used: {engine.stats.requests_used}/{config.max_requests}",
+                f"second_pass_requests_used: {engine.stats.second_pass_requests_used}/{config.second_pass_max_requests}",
+                f"cache_hits: {engine.stats.cache_hits}",
+                f"checkpoint_hits: {engine.stats.checkpoint_hits}",
+                f"retries: {engine.stats.retries}",
+                f"images_processed: {engine.stats.images_processed}",
                 f"images_sent: {engine.stats.images_sent}",
                 f"input_tokens: {engine.stats.input_tokens}",
                 f"output_tokens: {engine.stats.output_tokens}",
+                f"estimated_cost_usd: {engine.stats.estimated_cost_usd:.6f}",
+                f"runtime_seconds: {engine.stats.runtime_seconds:.4f}",
                 f"output: {output_path}",
             ]
         )

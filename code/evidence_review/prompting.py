@@ -24,6 +24,9 @@ from .schemas import (
     parse_supporting_image_ids,
 )
 
+PROMPT_VERSION: str = "v1"
+SECOND_PASS_PROMPT_VERSION: str = "v1_review"
+
 PROMPT_OUTPUT_KEYS: tuple[str, ...] = (
     "evidence_standard_met",
     "evidence_standard_met_reason",
@@ -38,6 +41,16 @@ PROMPT_OUTPUT_KEYS: tuple[str, ...] = (
 )
 
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*\n?(.*?)\n?```$", re.DOTALL | re.IGNORECASE)
+_AMBIGUOUS_SECOND_PASS_FLAGS: frozenset[str] = frozenset(
+    {
+        "claim_mismatch",
+        "wrong_object",
+        "wrong_object_part",
+        "blurry_image",
+        "low_light_or_glare",
+        "cropped_or_obstructed",
+    }
+)
 
 
 class ModelResponseError(ValueError):
@@ -202,3 +215,49 @@ def parse_model_json_output(
         )
     except ValueError as exc:
         raise ModelResponseError(f"Model output failed schema validation: {exc}") from exc
+
+
+def needs_second_pass_review(first_pass: ClaimOutput, valid_image_count: int) -> bool:
+    """Return True only when the first-pass output shows conflicting or ambiguous multi-image signals."""
+    if first_pass.evidence_standard_met and first_pass.claim_status == "not_enough_information":
+        return True
+    if not first_pass.evidence_standard_met and first_pass.claim_status in {"supported", "contradicted"}:
+        return True
+    if (
+        valid_image_count >= 2
+        and first_pass.claim_status == "not_enough_information"
+        and any(flag in _AMBIGUOUS_SECOND_PASS_FLAGS for flag in first_pass.risk_flags)
+    ):
+        return True
+    return False
+
+
+def build_second_pass_prompt(
+    claim: ClaimInput,
+    allegation: ExtractedAllegation,
+    image_ids: Sequence[str],
+    unreadable_image_ids: Sequence[str],
+    user_history: UserHistory | None,
+    requirements: Sequence[EvidenceRequirement],
+    first_pass: ClaimOutput,
+) -> str:
+    """Build a focused second-pass verification prompt to resolve conflicting evidence."""
+    base_prompt = build_verification_prompt(
+        claim=claim,
+        allegation=allegation,
+        image_ids=image_ids,
+        unreadable_image_ids=unreadable_image_ids,
+        user_history=user_history,
+        requirements=requirements,
+    )
+    first_pass_summary = {
+        key: first_pass.to_csv_row()[key] for key in PROMPT_OUTPUT_KEYS
+    }
+    return (
+        f"{base_prompt}\n\n"
+        "Second-Pass Ambiguity Review:\n"
+        f"Previous assessment had conflicting or ambiguous evidence: {json.dumps(first_pass_summary)}\n"
+        "Re-examine all attached images together against the extracted allegation. Resolve any mismatch or "
+        "inconsistency between evidence_standard_met and claim_status without inventing damage or image IDs. "
+        "Return ONLY the final 10-key JSON object."
+    )

@@ -1,4 +1,4 @@
-"""Model configuration, in-memory image encoding, and lightweight vision REST client."""
+"""Model configuration, image preprocessing, error classification, and vision REST client."""
 
 from __future__ import annotations
 
@@ -24,10 +24,33 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
     "openai": "https://api.openai.com/v1",
 }
+MAX_ALLOWED_CONCURRENCY: int = 4
+_TRANSIENT_HTTP_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
+_AUTH_HTTP_CODES: frozenset[int] = frozenset({401, 403})
 
 
-class MissingCredentialsError(RuntimeError):
+class InferenceError(RuntimeError):
+    """Base error raised when an inference request fails operationally."""
+
+
+class NonRetryableAPIError(InferenceError):
+    """Raised on non-retryable API or configuration errors (stops immediately)."""
+
+
+class AuthenticationAPIError(NonRetryableAPIError):
+    """Raised on authentication/authorization failures (HTTP 401/403 or missing credentials)."""
+
+
+class MissingCredentialsError(AuthenticationAPIError):
     """Raised when no API key is configured for the selected vision provider."""
+
+
+class TransientAPIError(InferenceError):
+    """Raised on transient network, timeout, or rate-limit errors eligible for backoff."""
+
+    def __init__(self, message: str, *, retry_after_seconds: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
 
 
 def load_env_file(env_path: Path) -> None:
@@ -48,9 +71,13 @@ def load_env_file(env_path: Path) -> None:
                 os.environ.setdefault(key, val)
 
 
+def _parse_env_bool(raw: str) -> bool:
+    return raw.strip().lower() in {"1", "true", "yes"}
+
+
 @dataclass(frozen=True)
 class EngineConfig:
-    """Configurable vision model settings and request budget."""
+    """Configurable vision model settings, execution bounds, and pricing assumptions."""
 
     provider: str = "gemini"
     model: str = "gemini-2.5-flash"
@@ -61,6 +88,17 @@ class EngineConfig:
     max_output_tokens: int = 512
     timeout_seconds: float = 60.0
     max_image_side: int = 1280
+    prompt_version: str = "v1"
+    jpeg_quality: int = 88
+    fix_orientation: bool = True
+    max_concurrency: int = 1
+    max_retries: int = 2
+    initial_backoff_seconds: float = 1.0
+    max_backoff_seconds: float = 16.0
+    enable_second_pass: bool = False
+    second_pass_max_requests: int = 0
+    input_cost_per_1m_tokens: float | None = None
+    output_cost_per_1m_tokens: float | None = None
 
     def __post_init__(self) -> None:
         if self.provider not in SUPPORTED_PROVIDERS:
@@ -73,8 +111,30 @@ class EngineConfig:
             raise ValueError(f"temperature must be between 0.0 and 2.0, got {self.temperature}")
         if self.max_output_tokens <= 0:
             raise ValueError("max_output_tokens must be > 0")
+        if self.timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be > 0")
         if self.max_image_side <= 0:
             raise ValueError("max_image_side must be > 0")
+        if not isinstance(self.prompt_version, str) or not self.prompt_version.strip():
+            raise ValueError("prompt_version must be a non-empty string")
+        if not (1 <= self.jpeg_quality <= 95):
+            raise ValueError(f"jpeg_quality must be between 1 and 95, got {self.jpeg_quality}")
+        if not (1 <= self.max_concurrency <= MAX_ALLOWED_CONCURRENCY):
+            raise ValueError(
+                f"max_concurrency must be between 1 and {MAX_ALLOWED_CONCURRENCY}, got {self.max_concurrency}"
+            )
+        if not (0 <= self.max_retries <= 5):
+            raise ValueError(f"max_retries must be between 0 and 5, got {self.max_retries}")
+        if self.initial_backoff_seconds < 0.0:
+            raise ValueError("initial_backoff_seconds must be >= 0.0")
+        if self.max_backoff_seconds < self.initial_backoff_seconds:
+            raise ValueError("max_backoff_seconds must be >= initial_backoff_seconds")
+        if self.second_pass_max_requests < 0:
+            raise ValueError("second_pass_max_requests must be >= 0")
+        if self.input_cost_per_1m_tokens is not None and self.input_cost_per_1m_tokens < 0.0:
+            raise ValueError("input_cost_per_1m_tokens must be >= 0.0")
+        if self.output_cost_per_1m_tokens is not None and self.output_cost_per_1m_tokens < 0.0:
+            raise ValueError("output_cost_per_1m_tokens must be >= 0.0")
 
     @classmethod
     def from_env(
@@ -85,6 +145,15 @@ class EngineConfig:
         max_requests: int | None = None,
         temperature: float | None = None,
         api_base_url: str | None = None,
+        timeout_seconds: float | None = None,
+        max_concurrency: int | None = None,
+        max_retries: int | None = None,
+        max_image_side: int | None = None,
+        jpeg_quality: int | None = None,
+        enable_second_pass: bool | None = None,
+        second_pass_max_requests: int | None = None,
+        input_cost_per_1m_tokens: float | None = None,
+        output_cost_per_1m_tokens: float | None = None,
         env_paths: Sequence[Path] = (),
     ) -> EngineConfig:
         """Resolve EngineConfig from optional .env files, environment variables, and overrides."""
@@ -127,6 +196,59 @@ class EngineConfig:
             else float(os.environ.get("EVIDENCE_TEMPERATURE", "0.0"))
         )
         resolved_base = api_base_url or os.environ.get("EVIDENCE_API_BASE_URL") or None
+        resolved_timeout = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else float(os.environ.get("EVIDENCE_TIMEOUT_SECONDS", "60.0"))
+        )
+        resolved_concurrency = (
+            max_concurrency
+            if max_concurrency is not None
+            else int(os.environ.get("EVIDENCE_MAX_CONCURRENCY", "1"))
+        )
+        resolved_retries = (
+            max_retries
+            if max_retries is not None
+            else int(os.environ.get("EVIDENCE_MAX_RETRIES", "2"))
+        )
+        resolved_side = (
+            max_image_side
+            if max_image_side is not None
+            else int(os.environ.get("EVIDENCE_MAX_IMAGE_SIDE", "1280"))
+        )
+        resolved_quality = (
+            jpeg_quality
+            if jpeg_quality is not None
+            else int(os.environ.get("EVIDENCE_JPEG_QUALITY", "88"))
+        )
+        resolved_second_pass = (
+            enable_second_pass
+            if enable_second_pass is not None
+            else _parse_env_bool(os.environ.get("EVIDENCE_ENABLE_SECOND_PASS", "false"))
+        )
+        resolved_second_pass_budget = (
+            second_pass_max_requests
+            if second_pass_max_requests is not None
+            else int(os.environ.get("EVIDENCE_SECOND_PASS_MAX_REQUESTS", "0"))
+        )
+        resolved_in_cost = (
+            input_cost_per_1m_tokens
+            if input_cost_per_1m_tokens is not None
+            else (
+                float(val)
+                if (val := os.environ.get("EVIDENCE_INPUT_COST_PER_1M"))
+                else None
+            )
+        )
+        resolved_out_cost = (
+            output_cost_per_1m_tokens
+            if output_cost_per_1m_tokens is not None
+            else (
+                float(val)
+                if (val := os.environ.get("EVIDENCE_OUTPUT_COST_PER_1M"))
+                else None
+            )
+        )
 
         return cls(
             provider=resolved_provider,
@@ -135,6 +257,15 @@ class EngineConfig:
             api_base_url=resolved_base,
             max_requests=resolved_budget,
             temperature=resolved_temp,
+            timeout_seconds=resolved_timeout,
+            max_image_side=resolved_side,
+            jpeg_quality=resolved_quality,
+            max_concurrency=resolved_concurrency,
+            max_retries=resolved_retries,
+            enable_second_pass=resolved_second_pass,
+            second_pass_max_requests=resolved_second_pass_budget,
+            input_cost_per_1m_tokens=resolved_in_cost,
+            output_cost_per_1m_tokens=resolved_out_cost,
         )
 
 
@@ -153,10 +284,14 @@ def encode_image_for_model(
     image_path: Path,
     image_id: str,
     max_side: int = 1280,
+    *,
+    jpeg_quality: int = 88,
+    fix_orientation: bool = True,
 ) -> EncodedImage:
-    """Decode an image (JPEG/PNG/WEBP/AVIF), resize if oversized, and encode as JPEG bytes."""
+    """Decode an image, apply EXIF orientation correction, resize proportionally, and encode JPEG."""
     with Image.open(image_path) as img:
-        normalized = ImageOps.exif_transpose(img).convert("RGB")
+        oriented = ImageOps.exif_transpose(img) if fix_orientation else img
+        normalized = oriented.convert("RGB")
         width, height = normalized.size
         longest = max(width, height)
         if longest > max_side:
@@ -165,7 +300,15 @@ def encode_image_for_model(
             normalized = normalized.resize(new_size, Image.Resampling.LANCZOS)
             width, height = normalized.size
         buffer = BytesIO()
-        normalized.save(buffer, format="JPEG", quality=85, optimize=True)
+        # Use 4:4:4 sampling at high quality to retain fine scratches, cracks, and text edges.
+        subsampling = 0 if jpeg_quality >= 85 else -1
+        normalized.save(
+            buffer,
+            format="JPEG",
+            quality=jpeg_quality,
+            subsampling=subsampling,
+            optimize=True,
+        )
         return EncodedImage(
             image_id=image_id,
             mime_type="image/jpeg",
@@ -195,6 +338,19 @@ class VisionModelClient(Protocol):
         config: EngineConfig,
     ) -> ModelResponse:
         ...
+
+
+def _parse_retry_after(headers: object) -> float | None:
+    if headers is None or not hasattr(headers, "get"):
+        return None
+    raw = headers.get("Retry-After")
+    if not raw:
+        return None
+    try:
+        value = float(str(raw).strip())
+        return value if value >= 0.0 else None
+    except ValueError:
+        return None
 
 
 class HttpVisionClient:
@@ -236,9 +392,17 @@ class HttpVisionClient:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:300]
-            raise RuntimeError(f"Vision API HTTP {exc.code}: {detail}") from exc
-        except urllib.error.URLError as exc:
-            raise RuntimeError(f"Vision API network error: {exc.reason}") from exc
+            if exc.code in _AUTH_HTTP_CODES:
+                raise AuthenticationAPIError(f"Vision API auth HTTP {exc.code}: {detail}") from exc
+            if exc.code in _TRANSIENT_HTTP_CODES:
+                raise TransientAPIError(
+                    f"Vision API transient HTTP {exc.code}: {detail}",
+                    retry_after_seconds=_parse_retry_after(exc.headers),
+                ) from exc
+            raise NonRetryableAPIError(f"Vision API HTTP {exc.code}: {detail}") from exc
+        except (TimeoutError, urllib.error.URLError) as exc:
+            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            raise TransientAPIError(f"Vision API transient network error: {reason}") from exc
 
     def _call_gemini(
         self,
@@ -277,7 +441,7 @@ class HttpVisionClient:
 
         candidates = raw.get("candidates")
         if not isinstance(candidates, list) or not candidates:
-            raise RuntimeError(f"Gemini response returned no candidates: {raw!r}")
+            raise NonRetryableAPIError(f"Gemini response returned no candidates: {raw!r}")
         content = candidates[0].get("content", {})
         resp_parts = content.get("parts", [])
         text = "".join(
@@ -328,7 +492,7 @@ class HttpVisionClient:
 
         choices = raw.get("choices")
         if not isinstance(choices, list) or not choices:
-            raise RuntimeError(f"OpenAI response returned no choices: {raw!r}")
+            raise NonRetryableAPIError(f"OpenAI response returned no choices: {raw!r}")
         message = choices[0].get("message", {})
         text = str(message.get("content", "")).strip()
         usage = raw.get("usage", {})

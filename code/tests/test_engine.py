@@ -296,6 +296,8 @@ class TestCLIEndToEndAndCredentials(unittest.TestCase):
                     "2",
                     "--max-requests",
                     "2",
+                    "--no-cache",
+                    "--no-checkpoint",
                     "--output",
                     str(out_csv),
                 ],

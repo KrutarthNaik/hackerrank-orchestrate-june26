@@ -24,3 +24,12 @@ build/
 dist/
 .coverage
 code.zip
+
+# Runtime inference caches and checkpoints
+.cache/
+checkpoints/
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.ckpt.jsonl
