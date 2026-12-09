@@ -1,6 +1,6 @@
 # Evaluation Report — Multi-Modal Evidence Review
 
-- **Generated (UTC):** `2026-12-09T14:55:40+00:00`
+- **Generated (UTC):** `2026-12-09T15:03:39+00:00`
 - **Evaluation Dataset:** `dataset/sample_claims.csv` (`20` claims, `29` images)
 - **Target Test Dataset (Not Executed):** `dataset/claims.csv` (`44` claims, `82` images)
 - **Base Model Configuration:** provider=`gemini`, model=`gemini-2.5-flash`, temperature=`0.0`, max_image_side=`1280`, jpeg_quality=`88`, fix_orientation=`True`, second_pass=`False`
@@ -42,3 +42,9 @@ Not available — live model inference did not run (`0` primary calls executed).
 - **Selected Strategy:** `Strategy B — Evidence-First Prompting + Deterministic Reasoning & Validation (Provisional)`
 - **Provisional:** `yes`
 - **Rationale:** Live sample evaluation is blocked due to missing API credentials or quota, so no empirical winner could be measured yet. Strategy B remains the provisional default because it adds conversation allegation extraction, prompt-injection stripping, user-history risk-flag preservation, and deterministic schema consistency checks at negligible token overhead.
+
+## Test Dataset Processing Status (`dataset/claims.csv`)
+
+- **Output File:** `output.csv`
+- **Completed & Validated Predictions:** `0/44`
+- **Validation Status:** not generated (0/44 completed; blocked pending live API credentials and completed sample evaluation)

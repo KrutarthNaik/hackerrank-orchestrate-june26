@@ -78,6 +78,7 @@ from .schemas import (
     ISSUE_TYPES,
     OBJECT_PARTS_BY_CATEGORY,
     OUTPUT_COLUMNS,
+    OutputValidationReport,
     RISK_FLAGS,
     SEVERITIES,
     UserHistory,
@@ -87,6 +88,7 @@ from .schemas import (
     parse_risk_flags,
     parse_supporting_image_ids,
     validate_input_preservation,
+    validate_predictions_csv,
     write_predictions_csv,
 )
 
@@ -124,6 +126,7 @@ __all__ = [
     "NonRetryableAPIError",
     "OBJECT_PARTS_BY_CATEGORY",
     "OUTPUT_COLUMNS",
+    "OutputValidationReport",
     "PROMPT_OUTPUT_KEYS",
     "PROMPT_VERSION",
     "PROVIDER_FALLBACK_PRICING",
@@ -168,5 +171,6 @@ __all__ = [
     "validate_dataset_split",
     "validate_image",
     "validate_input_preservation",
+    "validate_predictions_csv",
     "write_predictions_csv",
 ]

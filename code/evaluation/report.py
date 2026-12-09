@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from evidence_review.client import EngineConfig
 from evidence_review.pricing import resolve_model_pricing
 from evidence_review.prompting import PROMPT_OUTPUT_KEYS
-from evidence_review.schemas import ClaimOutput
+from evidence_review.schemas import ClaimOutput, OutputValidationReport
 
 from .strategies import (
     STRATEGY_A_NAME,
@@ -193,6 +193,7 @@ def render_evaluation_report(
     selection: StrategySelection,
     blocked_reason: str | None = None,
     per_sample_rows: Sequence[SampleComparisonRow] = (),
+    test_output_report: OutputValidationReport | None = None,
 ) -> str:
     """Render evaluation_report.md with strictly factual results or explicit block status."""
     timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -354,4 +355,27 @@ def render_evaluation_report(
             "",
         ]
     )
+    if test_output_report is not None:
+        if test_output_report.is_valid:
+            out_status = f"valid ({test_output_report.valid_rows}/{test_output_report.expected_rows})"
+        elif not test_output_report.exists:
+            out_status = (
+                f"not generated ({test_output_report.valid_rows}/{test_output_report.expected_rows} "
+                "completed; blocked pending live API credentials and completed sample evaluation)"
+            )
+        else:
+            out_status = (
+                f"invalid ({test_output_report.valid_rows}/{test_output_report.expected_rows} valid; "
+                f"{len(test_output_report.errors)} errors)"
+            )
+        lines.extend(
+            [
+                "## Test Dataset Processing Status (`dataset/claims.csv`)",
+                "",
+                f"- **Output File:** `{test_output_report.output_path.name}`",
+                f"- **Completed & Validated Predictions:** `{test_output_report.valid_rows}/{test_output_report.expected_rows}`",
+                f"- **Validation Status:** {out_status}",
+                "",
+            ]
+        )
     return "\n".join(lines)

@@ -472,3 +472,93 @@ def write_predictions_csv(
         writer.writeheader()
         for row in outputs:
             writer.writerow(row.to_csv_row())
+
+
+@dataclass(frozen=True)
+class OutputValidationReport:
+    """Validation result for a generated predictions CSV file."""
+
+    output_path: Path
+    exists: bool
+    expected_rows: int
+    valid_rows: int
+    is_valid: bool
+    errors: tuple[str, ...]
+
+
+def validate_predictions_csv(
+    output_path: Path,
+    expected_inputs: Sequence[ClaimInput],
+) -> OutputValidationReport:
+    """Validate existence, 14-column schema, row alignment, allowed values, and consistency."""
+    expected_rows = len(expected_inputs)
+    if not output_path.is_file():
+        return OutputValidationReport(
+            output_path=output_path,
+            exists=False,
+            expected_rows=expected_rows,
+            valid_rows=0,
+            is_valid=False,
+            errors=(f"Missing predictions file: {output_path}",),
+        )
+
+    with open(output_path, "r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        header = tuple(reader.fieldnames or ())
+        if header != OUTPUT_COLUMNS:
+            return OutputValidationReport(
+                output_path=output_path,
+                exists=True,
+                expected_rows=expected_rows,
+                valid_rows=0,
+                is_valid=False,
+                errors=(f"Invalid CSV header: expected {OUTPUT_COLUMNS}, got {header}",),
+            )
+        raw_rows = list(reader)
+
+    errors: list[str] = []
+    if len(raw_rows) != expected_rows:
+        errors.append(f"Row count mismatch: expected {expected_rows}, got {len(raw_rows)}")
+
+    valid_rows = 0
+    for idx, raw_row in enumerate(raw_rows):
+        if None in raw_row:
+            errors.append(f"row {idx}: extra unmapped CSV columns")
+            continue
+        try:
+            parsed = ClaimOutput.from_csv_row(raw_row, strict_column_order=True)
+        except ValueError as exc:
+            errors.append(f"row {idx}: {exc}")
+            continue
+
+        if idx < expected_rows:
+            inp = expected_inputs[idx]
+            if (
+                parsed.user_id != inp.user_id
+                or parsed.image_paths != inp.image_paths
+                or parsed.user_claim != inp.user_claim
+                or parsed.claim_object != inp.claim_object
+            ):
+                errors.append(f"row {idx}: original input columns modified or reordered")
+                continue
+
+        if parsed.issue_type == "none" and parsed.severity not in {"none", "unknown"}:
+            errors.append(
+                f"row {idx}: inconsistent issue_type='none' with severity={parsed.severity!r}"
+            )
+            continue
+        if parsed.claim_status == "supported" and parsed.issue_type == "none":
+            errors.append(f"row {idx}: inconsistent claim_status='supported' with issue_type='none'")
+            continue
+
+        valid_rows += 1
+
+    is_valid = len(errors) == 0 and valid_rows == expected_rows
+    return OutputValidationReport(
+        output_path=output_path,
+        exists=True,
+        expected_rows=expected_rows,
+        valid_rows=valid_rows,
+        is_valid=is_valid,
+        errors=tuple(errors),
+    )

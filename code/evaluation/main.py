@@ -30,6 +30,7 @@ from evidence_review.dataset import (  # noqa: E402
     load_user_history,
 )
 from evidence_review.images import parse_image_paths  # noqa: E402
+from evidence_review.schemas import validate_predictions_csv  # noqa: E402
 
 from evaluation.report import (  # noqa: E402
     compare_strategies_per_sample,
@@ -232,6 +233,7 @@ def run_evaluation(
                 run_a = None
                 run_b = None
 
+    test_output_report = validate_predictions_csv(REPO_ROOT / "output.csv", test_claims)
     selection = select_final_strategy(run_a, run_b, blocked_reason=blocked_reason)
     report_text = render_evaluation_report(
         config=config,
@@ -246,6 +248,7 @@ def run_evaluation(
         selection=selection,
         blocked_reason=blocked_reason,
         per_sample_rows=per_sample_rows,
+        test_output_report=test_output_report,
     )
     report_path.parent.mkdir(parents=True, exist_ok=True)
     with open(report_path, "w", encoding="utf-8", newline="\n") as handle:
