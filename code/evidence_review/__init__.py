@@ -1,5 +1,19 @@
-"""Core data loading, image validation, and output schema foundation."""
+"""Core data loading, image validation, schema validation, and multimodal verification."""
 
+from .allegation import ExtractedAllegation, extract_claim_allegation
+from .client import (
+    DEFAULT_BASE_URLS,
+    DEFAULT_MODELS,
+    EncodedImage,
+    EngineConfig,
+    HttpVisionClient,
+    MissingCredentialsError,
+    ModelResponse,
+    SUPPORTED_PROVIDERS,
+    VisionModelClient,
+    encode_image_for_model,
+    load_env_file,
+)
 from .dataset import (
     DatasetValidationReport,
     EVIDENCE_REQUIREMENT_COLUMNS,
@@ -12,6 +26,7 @@ from .dataset import (
     load_user_history,
     validate_dataset_split,
 )
+from .engine import ClaimVerificationEngine, EngineStats, RequestBudgetExceededError
 from .images import (
     ImagePathEscapeError,
     ImageValidationResult,
@@ -22,6 +37,12 @@ from .images import (
     resolve_image_path,
     validate_claim_images,
     validate_image,
+)
+from .prompting import (
+    ModelResponseError,
+    PROMPT_OUTPUT_KEYS,
+    build_verification_prompt,
+    parse_model_json_output,
 )
 from .schemas import (
     CLAIM_OBJECTS,
@@ -50,20 +71,38 @@ __all__ = [
     "CLAIM_STATUSES",
     "ClaimInput",
     "ClaimOutput",
+    "ClaimVerificationEngine",
+    "DEFAULT_BASE_URLS",
+    "DEFAULT_MODELS",
     "DatasetValidationReport",
     "EVIDENCE_REQUIREMENT_COLUMNS",
+    "EncodedImage",
+    "EngineConfig",
+    "EngineStats",
     "EvidenceRequirement",
+    "ExtractedAllegation",
+    "HttpVisionClient",
     "INPUT_COLUMNS",
     "ISSUE_TYPES",
     "ImagePathEscapeError",
     "ImageValidationResult",
+    "MissingCredentialsError",
+    "ModelResponse",
+    "ModelResponseError",
     "OBJECT_PARTS_BY_CATEGORY",
     "OUTPUT_COLUMNS",
+    "PROMPT_OUTPUT_KEYS",
     "RISK_FLAGS",
+    "RequestBudgetExceededError",
     "SEVERITIES",
     "SUPPORTED_IMAGE_FORMATS",
+    "SUPPORTED_PROVIDERS",
     "USER_HISTORY_COLUMNS",
     "UserHistory",
+    "VisionModelClient",
+    "build_verification_prompt",
+    "encode_image_for_model",
+    "extract_claim_allegation",
     "extract_image_id",
     "extract_image_ids",
     "format_lowercase_bool",
@@ -71,11 +110,13 @@ __all__ = [
     "get_evidence_requirements",
     "get_user_history",
     "load_claims",
+    "load_env_file",
     "load_evidence_requirements",
     "load_sample_claims",
     "load_user_history",
     "parse_image_paths",
     "parse_lowercase_bool",
+    "parse_model_json_output",
     "parse_risk_flags",
     "parse_supporting_image_ids",
     "resolve_image_path",

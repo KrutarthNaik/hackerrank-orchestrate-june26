@@ -1,4 +1,4 @@
-"""CLI entry point for Multi-Modal Evidence Review dataset validation."""
+"""CLI entry point for Multi-Modal Evidence Review validation and claim verification."""
 
 from __future__ import annotations
 
@@ -11,31 +11,90 @@ CODE_DIR = Path(__file__).resolve().parent
 if str(CODE_DIR) not in sys.path:
     sys.path.insert(0, str(CODE_DIR))
 
-from evidence_review.dataset import DatasetValidationReport, validate_dataset_split  # noqa: E402
+from evidence_review.client import (  # noqa: E402
+    EngineConfig,
+    MissingCredentialsError,
+    SUPPORTED_PROVIDERS,
+    VisionModelClient,
+)
+from evidence_review.dataset import (  # noqa: E402
+    DatasetValidationReport,
+    load_claims,
+    load_evidence_requirements,
+    load_sample_claims,
+    load_user_history,
+    validate_dataset_split,
+)
+from evidence_review.engine import (  # noqa: E402
+    ClaimVerificationEngine,
+    RequestBudgetExceededError,
+)
+from evidence_review.schemas import write_predictions_csv  # noqa: E402
 
 
 def build_parser() -> argparse.ArgumentParser:
     """Create the CLI argument parser."""
-    default_dataset_dir = CODE_DIR.parent / "dataset"
+    repo_root = CODE_DIR.parent
     parser = argparse.ArgumentParser(
-        description="Multi-Modal Evidence Review foundation CLI",
+        description="Multi-Modal Evidence Review validation and verification CLI",
     )
     parser.add_argument(
         "--dataset",
         choices=("sample", "test"),
         default="sample",
-        help="Dataset split to inspect and validate (default: sample).",
+        help="Dataset split to inspect or verify (default: sample).",
     )
     parser.add_argument(
         "--dataset-dir",
         type=Path,
-        default=default_dataset_dir,
+        default=repo_root / "dataset",
         help="Path to the dataset directory (default: ../dataset).",
     )
     parser.add_argument(
         "--validate",
         action="store_true",
-        help="Run CSV schema, lookup, and image readability validation.",
+        help="Run CSV schema, lookup, and image readability validation (default mode).",
+    )
+    parser.add_argument(
+        "--run",
+        action="store_true",
+        help="Run multimodal claim verification and write predictions CSV.",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Output CSV path (implies --run; defaults to ../output.csv for test or ../sample_output.csv for sample).",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Process only the first N claims (useful for budgeted sample runs).",
+    )
+    parser.add_argument(
+        "--max-requests",
+        type=int,
+        default=None,
+        help="Maximum allowed vision model requests (overrides EVIDENCE_MAX_REQUESTS).",
+    )
+    parser.add_argument(
+        "--provider",
+        choices=SUPPORTED_PROVIDERS,
+        default=None,
+        help="Vision provider override (gemini or openai).",
+    )
+    parser.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help="Vision model name override.",
+    )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help="Sampling temperature override (default: 0.0).",
     )
     return parser
 
@@ -61,12 +120,75 @@ def format_report(report: DatasetValidationReport) -> str:
     return "\n".join(lines)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def _run_verification(
+    args: argparse.Namespace,
+    *,
+    client: VisionModelClient | None = None,
+) -> int:
+    dataset_dir: Path = args.dataset_dir
+    if args.limit is not None and args.limit <= 0:
+        print("--limit must be a positive integer", file=sys.stderr)
+        return 2
+
+    history_by_user = load_user_history(dataset_dir / "user_history.csv")
+    requirements = load_evidence_requirements(dataset_dir / "evidence_requirements.csv")
+    if args.dataset == "sample":
+        claims = [row.to_claim_input() for row in load_sample_claims(dataset_dir / "sample_claims.csv")]
+        default_output = CODE_DIR.parent / "sample_output.csv"
+    else:
+        claims = load_claims(dataset_dir / "claims.csv")
+        default_output = CODE_DIR.parent / "output.csv"
+
+    if args.limit is not None:
+        claims = claims[: args.limit]
+
+    output_path: Path = args.output if args.output is not None else default_output
+    config = EngineConfig.from_env(
+        provider=args.provider,
+        model=args.model,
+        max_requests=args.max_requests,
+        temperature=args.temperature,
+        env_paths=(CODE_DIR / ".env", CODE_DIR.parent / ".env"),
+    )
+    engine = ClaimVerificationEngine(config=config, client=client)
+
+    try:
+        outputs = engine.verify_claims(claims, dataset_dir, history_by_user, requirements)
+    except (MissingCredentialsError, RequestBudgetExceededError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    write_predictions_csv(output_path, outputs, expected_inputs=claims)
+    print(
+        "\n".join(
+            [
+                f"dataset: {args.dataset}",
+                f"provider: {config.provider}",
+                f"model: {config.model}",
+                f"claims_processed: {engine.stats.claims_processed}",
+                f"requests_used: {engine.stats.requests_used}/{config.max_requests}",
+                f"images_sent: {engine.stats.images_sent}",
+                f"input_tokens: {engine.stats.input_tokens}",
+                f"output_tokens: {engine.stats.output_tokens}",
+                f"output: {output_path}",
+            ]
+        )
+    )
+    return 0
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    client: VisionModelClient | None = None,
+) -> int:
     """Run CLI command and return process exit code."""
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
-    # Foundation stage performs non-AI dataset/schema/image validation by default.
-    _ = args.validate
+    should_run = args.run or args.output is not None
+    if should_run and not args.validate:
+        return _run_verification(args, client=client)
+
     report = validate_dataset_split(args.dataset_dir, split=args.dataset)
     print(format_report(report))
     return 0 if not report.errors else 1
